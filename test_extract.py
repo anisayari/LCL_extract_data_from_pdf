@@ -47,6 +47,28 @@ class ExtractTests(unittest.TestCase):
             with self.subTest(date=date), self.assertRaises(ValueError):
                 clean_table(pd.DataFrame([["X", date, value, None]], columns=COLUMNS))
 
+    def test_mixed_pdf_includes_tables_with_qualified_date_headings(self):
+        split = ["LIBELLE", "VALEUR", "DEBIT", "CREDIT"]
+        row = ["01.04", "VIREMENT", "01.04.24", None, "20,00"]
+        tables = [
+            pd.DataFrame([["02.04 TEST", "02.04.24", "3,00", None]], columns=COLUMNS),
+            pd.DataFrame([["DATE OPERATION", *split], row]),
+            pd.DataFrame([row], columns=["DATE\nD’OPÉRATION", *split]),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "mixed.pdf").touch()
+            output = root / "data.csv"
+            self.assertEqual(extract(root, output, lambda path: tables), 3)
+            with output.open(newline="") as handle:
+                rows = list(csv.reader(handle))
+            self.assertEqual(rows[2:], [["01.04 VIREMENT", "2024-04-01", "", "20.00"]] * 2)
+
+    def test_ambiguous_transaction_dates_are_not_guessed(self):
+        header = ["DATE", "DATE OPERATION", "LIBELLE", "VALEUR", "DEBIT", "CREDIT"]
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            clean_table(pd.DataFrame([header, ["01.04", "02.04", "X", "01.04.24", 1, None]]))
+
     def test_one_unreadable_pdf_does_not_create_a_partial_export(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

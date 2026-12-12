@@ -3,6 +3,7 @@
 import argparse
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+import re
 import tempfile
 
 import pandas as pd
@@ -12,7 +13,12 @@ COLUMNS = ["DATE LIBELLE", "VALEUR", "DEBIT", "CREDIT"]
 
 
 def _header(values):
-    return [" ".join(str(value).upper().split()) for value in values]
+    header = [" ".join(str(value).upper().split()) for value in values]
+    # Split layouts can label the transaction date "DATE OPERATION".
+    # Normalize every candidate so ambiguous dates fail the duplicate check.
+    if "LIBELLE" in header and COLUMNS[0] not in header:
+        header = ["DATE" if re.match(r"^DATE\b", name) else name for name in header]
+    return header
 
 
 def _is_transaction_table(header):
