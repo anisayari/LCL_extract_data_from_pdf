@@ -1,7 +1,7 @@
 import csv
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pandas as pd
@@ -137,10 +137,10 @@ class ExtractTests(unittest.TestCase):
             for row in cases:
                 table = pd.DataFrame([["01.04 DEMO", "01.04.24", "3,00", None], row], columns=COLUMNS)
                 with self.subTest(row=row), self.assertRaises(ValueError):
-                    extract(root, output, lambda path: [table])
+                    extract(root, output, lambda path, table=table: [table])
                 self.assertEqual(output.read_text(), "previous")
 
-    def test_fallback_if_area_detection_only_recognizes_unrelated_table(self):
+    def test_fallback_if_whole_page_only_recognizes_unrelated_table(self):
         unrelated = pd.DataFrame([["Page 1"]])
         actual = pd.DataFrame([["01.04 DEMO", "01.04.24", "3,00", None]], columns=COLUMNS)
         tabula = Mock()
@@ -148,7 +148,69 @@ class ExtractTests(unittest.TestCase):
         with patch.dict("sys.modules", {"tabula": tabula}):
             self.assertIs(read_tables(Path("sample.pdf"))[0], actual)
         self.assertEqual(tabula.read_pdf.call_count, 2)
-        self.assertFalse(tabula.read_pdf.call_args.kwargs["guess"])
+        attempts = tabula.read_pdf.call_args_list
+        self.assertEqual([call.kwargs["guess"] for call in attempts], [False, True])
+        for call in attempts:
+            self.assertIs(call.kwargs["pandas_options"]["dtype"], str)
+
+    def test_titled_pages_keep_joined_dates_precision_and_repeated_headers(self):
+        heading = ["DATE LIBELLÉ VALEUR", "DÉBIT", "CRÉDIT", None]
+        table = pd.DataFrame([
+            heading,
+            ["000123 02.01.24", "9007199254740991.01", None, None],
+            heading,
+            ["03.01 ÉPICERIE 03/01/2024", None, "01,10", None],
+            ["NOUVEAU SOLDE", None, "500,00", None],
+        ], columns=["TITLE", " ", " ", "Page 1"])
+        clean = clean_table(table)
+        self.assertEqual(clean[COLUMNS[0]].tolist(), ["000123", "03.01 ÉPICERIE"])
+        self.assertEqual(clean["VALEUR"].dt.day.tolist(), [2, 3])
+        self.assertEqual(str(clean["DEBIT"].iloc[0]), "9007199254740991.01")
+        self.assertEqual(str(clean["CREDIT"].iloc[1]), "1.10")
+
+    def test_joined_date_must_be_a_complete_terminal_date(self):
+        heading = ["DATE LIBELLÉ VALEUR", "DÉBIT", "CRÉDIT"]
+        for value in ["FEE", "FEE 2.1", "FEE 03/01.24", "FEE 31/02/2024", "03/01/24 DEMO"]:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                clean_table(pd.DataFrame([[value, "1,20", None]], columns=heading))
+
+    def test_fully_collapsed_payment_headings_cannot_be_silently_skipped(self):
+        valid = pd.DataFrame([["01.04 DEMO", "01.04.24", "3,00", None]], columns=COLUMNS)
+        collapsed = pd.DataFrame([["Page 2"], ["DATE LIBELLÉ VALEUR DÉBIT CRÉDIT"], ["DEMO 02.04.24 11,00"]])
+        tabula = Mock()
+        tabula.read_pdf.return_value = [valid, collapsed]
+        with patch.dict("sys.modules", {"tabula": tabula}), self.assertRaisesRegex(ValueError, "separate"):
+            read_tables(Path("sample.pdf"))
+
+    def test_iterator_failure_after_many_rows_leaves_only_the_old_file(self):
+        table = pd.DataFrame([["ALPHA", "01.02.24", "1.00", None]] * 300, columns=COLUMNS)
+
+        def read(path):
+            for _ in range(10):
+                yield table
+            raise OSError("read interrupted")
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "synthetic.pdf"
+            source.touch()
+            output = root / "previous.csv"
+            output.write_text("previous")
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                extract(root, output, read)
+            self.assertEqual(output.read_text(), "previous")
+            self.assertEqual(set(root.iterdir()), {source, output})
+
+    def test_csv_quotes_newlines_and_does_not_merge_identical_payments(self):
+        label = '01.02 "ÉPICERIE", A\\r\\nB'
+        table = pd.DataFrame([[label, "01.02.24", None, "1,20"]], columns=COLUMNS)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "synthetic.pdf").touch()
+            output = root / "data.csv"
+            self.assertEqual(extract(root, output, lambda path: iter([table, table])), 2)
+            with output.open(encoding="utf-8", newline="") as stream:
+                self.assertEqual(list(csv.reader(stream)), [COLUMNS] + [[label, "2024-02-01", "", "1.20"]] * 2)
 
     def test_output_must_never_replace_a_source_pdf(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -1,17 +1,21 @@
 """Extract transaction tables from LCL PDF statements into a single private CSV."""
 
 import argparse
-from datetime import datetime
-from decimal import Decimal
-from pathlib import Path
+import csv
 import re
 import tempfile
 import unicodedata
+from datetime import datetime
+from decimal import Decimal
+from itertools import chain
+from pathlib import Path
+from subprocess import CalledProcessError
 
 import pandas as pd
 
-
 COLUMNS = ["DATE LIBELLE", "VALEUR", "DEBIT", "CREDIT"]
+JOINED = "DATE LIBELLE VALEUR"
+VALUE_DATE = re.compile(r"[0-9]{1,2}([./])[0-9]{1,2}\1(?:[0-9]{2}|[0-9]{4})")
 
 
 def _normalized(value):
@@ -35,6 +39,8 @@ def _header(values):
 
 
 def _is_transaction_table(header):
+    if JOINED in header:
+        return {"DEBIT", "CREDIT"}.issubset(header)
     if not set(COLUMNS[1:]).issubset(header):
         return False
     return COLUMNS[0] in header or {"DATE", "LIBELLE"}.issubset(header)
@@ -54,6 +60,8 @@ def _find_header(table):
 
 
 def _text(value):
+    if isinstance(value, str):
+        return value.strip()
     return "" if pd.isna(value) else str(value).strip()
 
 
@@ -68,7 +76,7 @@ def _amount(value):
 
 
 def _value_date(text):
-    if re.fullmatch(r"[0-9]{1,2}([./])[0-9]{1,2}\1(?:[0-9]{2}|[0-9]{4})", text):
+    if VALUE_DATE.fullmatch(text):
         normalized = text.replace("/", ".")
         year = "%Y" if len(normalized.split(".")[-1]) == 4 else "%y"
         try:
@@ -78,28 +86,40 @@ def _value_date(text):
     raise ValueError("Invalid value date (expected dd.mm.yy or dd.mm.yyyy)")
 
 
-def clean_table(table):
-    """Return normalized transactions, or None for a non-transaction table."""
-    found = _find_header(table)
-    if found is None:
-        return None
+def _transactions(table, found):
     header, start = found
-    if any(header.count(name) > 1 for name in COLUMNS + ["DATE", "LIBELLE"]):
+    if any(header.count(name) > 1 for name in COLUMNS + ["DATE", "LIBELLE", JOINED]):
         raise ValueError("Ambiguous statement headings")
-    table = table.iloc[start:].copy()
-    table.columns = header
-    if COLUMNS[0] not in header:
-        date = table["DATE"].fillna("").astype(str)
-        label = table["LIBELLE"].fillna("").astype(str)
-        table[COLUMNS[0]] = (date + " " + label).str.strip()
+    joined = JOINED in header
+    if joined and any(name in header for name in COLUMNS[:2] + ["DATE", "LIBELLE"]):
+        raise ValueError("Ambiguous statement headings")
 
-    rows = []
-    for row in table[COLUMNS].itertuples(index=False, name=None):
-        label, date, debit, credit = map(_text, row)
-        # A repeated split heading now has "DATE OPERATION LIBELLE" in
-        # its first merged cell. Check the three other headings independently.
-        if _header(row[1:]) == COLUMNS[1:]:
-            continue
+    # A title spanning columns may make Tabula join the label and value
+    # date throughout the page. Only separate a complete terminal date.
+    if joined:
+        fields = [JOINED, "DEBIT", "CREDIT"]
+    elif COLUMNS[0] in header:
+        fields = COLUMNS
+    else:
+        fields = ["DATE", "LIBELLE", "VALEUR", "DEBIT", "CREDIT"]
+    data = table.iloc[start:, [header.index(field) for field in fields]]
+    for row in data.itertuples(index=False, name=None):
+        *parts, debit, credit = map(_text, row)
+        if joined:
+            label = parts[0]
+            if _normalized(label) == JOINED and _header(row[1:]) == fields[1:]:
+                continue
+            words = label.rsplit(maxsplit=1)
+            if words and VALUE_DATE.fullmatch(words[-1]):
+                date = words.pop()
+                label = words[0] if words else ""
+            else:
+                date = ""
+        else:
+            date = parts.pop()
+            label = " ".join(parts).strip()
+            if date and not date[0].isdigit() and _header(row[-3:]) == COLUMNS[1:]:
+                continue
         if not date:
             # Statements also contain page totals and balance lines. Only
             # those known summaries may have money without a value date.
@@ -116,51 +136,85 @@ def clean_table(table):
             raise ValueError("Missing transaction amount")
         if debit and credit:
             raise ValueError("Ambiguous transaction with both debit and credit")
-        rows.append((label, value_date, debit, credit))
-    return pd.DataFrame(rows, columns=COLUMNS)
+        yield label, value_date, debit, credit
+
+
+def clean_table(table):
+    """Return normalized transactions, or None for a non-transaction table."""
+    found = _find_header(table)
+    if found is None:
+        return None
+    return pd.DataFrame(_transactions(table, found), columns=COLUMNS)
+
+
+def _collapsed_headings(table):
+    # A wider title can even collapse debit and credit into one column.
+    # Such a page must never disappear unnoticed among valid pages.
+    for row in chain([table.columns], table.itertuples(index=False, name=None)):
+        words = _normalized(" ".join(_text(cell) for cell in row)).split()
+        if {"DATE", "LIBELLE", "VALEUR", "DEBIT", "CREDIT"}.issubset(words):
+            return True
+    return False
 
 
 def read_tables(path):
     import tabula
 
-    options = dict(stream=True, multiple_tables=True, pages="all")
-    tables = tabula.read_pdf(str(path), **options)
-    # Tabula's area detection can overlook a small table with no borders.
-    if any(_find_header(table) is not None and not table.empty for table in tables or []):
-        return tables
-    return tabula.read_pdf(str(path), guess=False, **options)
+    # Inference strips leading zeros, rounds cents and can turn invalid
+    # amounts such as "1E2" into valid-looking numbers before validation.
+    options = dict(stream=True, multiple_tables=True, pages="all", pandas_options={"dtype": str})
+    # Area detection can return only the larger tables of a multi-page
+    # statement. Prefer whole pages, never concatenate both passes.
+    tables = tabula.read_pdf(str(path), guess=False, **options)
+    recognized = False
+    collapsed = 0
+    for table in tables or []:
+        if _find_header(table) is not None:
+            recognized = recognized or not table.empty
+        elif _collapsed_headings(table):
+            collapsed += 1
+    if not recognized:
+        tables = tabula.read_pdf(str(path), guess=True, **options)
+        if collapsed:
+            collapsed -= sum(not t.empty and _find_header(t) is not None for t in tables or [])
+    if collapsed > 0:
+        raise ValueError(f"Cannot separate transaction columns on all pages in {path.name}")
+    return tables or []
 
 
 def extract(input_dir, output, reader=read_tables):
     if output.suffix.lower() != ".csv":
         raise ValueError("Output must end in .csv")
-    transactions = []
-    for path in sorted(input_dir.iterdir()):
-        if not path.is_file() or path.suffix.lower() != ".pdf":
-            continue
-        before = len(transactions)
-        for table in reader(path):
-            cleaned = clean_table(table)
-            if cleaned is not None and not cleaned.empty:
-                transactions.append(cleaned)
-        if len(transactions) == before:
-            raise ValueError(f"No matching transactions in {path.name}")
-    if not transactions:
+    paths = sorted(path for path in input_dir.iterdir()
+                   if path.is_file() and path.suffix.lower() == ".pdf")
+    if not paths:
         raise ValueError("No matching transactions found in the input PDFs")
 
-    data = pd.concat(transactions, ignore_index=True)
-    # Never leave a partial CSV or truncate an existing export on failure.
-    with tempfile.NamedTemporaryFile(
+    # Stream to a private sibling file. Close it before replacing or
+    # deleting it, including on Windows and after a late parsing failure.
+    count = 0
+    handle = tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", newline="", dir=output.parent, delete=False
-    ) as handle:
-        temporary = Path(handle.name)
-        try:
-            data.to_csv(handle, index=False, date_format="%Y-%m-%d")
-            handle.close()
-            temporary.replace(output)
-        finally:
-            temporary.unlink(missing_ok=True)
-    return len(data)
+    )
+    temporary = Path(handle.name)
+    try:
+        with handle:
+            writer = csv.writer(handle)
+            writer.writerow(COLUMNS)
+            for path in paths:
+                before = count
+                for table in reader(path):
+                    found = _find_header(table)
+                    if found is not None:
+                        for label, date, debit, credit in _transactions(table, found):
+                            writer.writerow((label, date.date().isoformat(), debit, credit))
+                            count += 1
+                if count == before:
+                    raise ValueError(f"No matching transactions in {path.name}")
+        temporary.replace(output)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return count
 
 
 if __name__ == "__main__":
@@ -172,6 +226,8 @@ if __name__ == "__main__":
         parser.error("--output must end in .csv")
     try:
         count = extract(args.input_dir, args.output)
+    except CalledProcessError:
+        parser.error("Tabula could not read a PDF. Check that the input files are valid and unlocked.")
     except (OSError, ValueError, ImportError) as error:
         parser.error(str(error))
     print(f"Exported {count} transaction(s).")
