@@ -23,10 +23,21 @@ Output columns are `DATE LIBELLE`, `VALEUR` (YYYY-MM-DD), `DEBIT` and `CREDIT`
 If any PDF has no matching transactions or a recognized transaction cannot be
 parsed, the previous CSV is kept.
 
-The parser expects French value dates like `31.01.24` and both amount columns.
-Tables with other headings are ignored. Scans require OCR first. Always check
-the extracted amounts and transaction count against your statements. Keep
-PDFs and exports private, including when reporting parsing problems.
+Value dates may use dots or slashes and either two or four year digits.
+The parser accepts accented headings such as `DÉBIT` and `CRÉDIT` as well as
+split date and description columns. It accepts French thousands spaces and up
+to two decimal places. A payment with a missing date, no amount, or two
+nonzero amounts stops the export. Recognized balance lines and totals without
+a value date are excluded.
+
+Unrecognized tables can still be skipped. Scans require OCR first. Always
+compare transaction counts and amounts against the original statements.
+Keep PDFs and exports private when reporting parsing problems.
 
 Run the synthetic tests with `python -m unittest -v`. They do not require Java
 or any bank statements.
+
+For an optional Java integration check, install `reportlab` in the same
+environment and run `python check_tabula.py`. It generates a two-page PDF in a
+temporary folder and checks all four exported transactions without accessing
+your statement directory.
