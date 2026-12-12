@@ -1,1 +1,8 @@
-.idea/ 
+.idea/
+.venv/
+__pycache__/
+input_pdf/*
+!input_pdf/empty
+*.pdf
+*.PDF
+*.csv

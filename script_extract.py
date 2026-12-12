@@ -1,59 +1,123 @@
-import tabula
-from os import listdir
-from os.path import isfile, join
-import os
+"""Extract transaction tables from LCL PDF statements into a single private CSV."""
+
+import argparse
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+import tempfile
+
 import pandas as pd
-from tqdm import tqdm
 
-mypath = './input_pdf/'
-onlyfiles = [f for f in tqdm(listdir(mypath)) if isfile(join(mypath, f))]
-print(onlyfiles)
 
-dfs_clean = []
-for file in tqdm(onlyfiles):
-    path = os.path.join('./input_pdf/', file)
-    dfs = tabula.read_pdf(path, stream=True,multiple_tables=True, pages="all",)
-    for df in dfs:
-        df.columns = df.iloc[0]
-        df = df[1:]
-        print(df.columns)
-        for col in ['DATE LIBELLE','VALEUR','DEBIT','CREDIT']:
-            if col not in df.columns :
-                print('[ERROR] COLUMN')
-                if col == 'DATE LIBELLE' and 'VALEUR' in df.columns:
-                    name_date_to_clean = ''
-                    for col in df.columns:
-                        if type(col) == str:
-                            if 'DATE' in col:
-                                name_date_to_clean = col
-                    if name_date_to_clean != '':
-                        df[name_date_to_clean] = df[name_date_to_clean].astype(str)
-                        df.LIBELLE.fillna('', inplace=True)
-                        df['LIBELLE'] =  df['LIBELLE'].astype(str)
-                        df['DATE LIBELLE'] = df[name_date_to_clean] + df['LIBELLE']
-                        df.drop(['LIBELLE', name_date_to_clean], axis=1, inplace=True)
-        #df = df.dropna(axis=1, how='all')
-        if 'VALEUR' not in df.columns:
+COLUMNS = ["DATE LIBELLE", "VALEUR", "DEBIT", "CREDIT"]
+
+
+def _header(values):
+    return [" ".join(str(value).upper().split()) for value in values]
+
+
+def _is_transaction_table(header):
+    if not set(COLUMNS[1:]).issubset(header):
+        return False
+    return COLUMNS[0] in header or {"DATE", "LIBELLE"}.issubset(header)
+
+
+def _amount(value):
+    if pd.isna(value):
+        return None
+    # Statements use French decimal commas and sometimes non-breaking spaces.
+    text = "".join(str(value).split()).replace(",", ".")
+    if not text:
+        return None
+    try:
+        amount = Decimal(text)
+    except InvalidOperation:
+        raise ValueError("Invalid transaction amount") from None
+    if not amount.is_finite():
+        raise ValueError("Invalid transaction amount")
+    return amount
+
+
+def clean_table(table):
+    """Return normalized transactions, or None for a non-transaction table."""
+    if table.empty:
+        return None
+    # Tabula sometimes infers headings and sometimes puts them in the first row.
+    header = _header(table.columns)
+    if not _is_transaction_table(header):
+        header = _header(table.iloc[0])
+        if not _is_transaction_table(header):
+            return None
+        table = table.iloc[1:]
+    table = table.copy()
+    table.columns = header
+    if any(header.count(name) > 1 for name in COLUMNS + ["DATE", "LIBELLE"]):
+        raise ValueError("Ambiguous statement headings")
+    if COLUMNS[0] not in header:
+        date = table["DATE"].fillna("").astype(str)
+        label = table["LIBELLE"].fillna("").astype(str)
+        table[COLUMNS[0]] = (date + " " + label).str.strip()
+
+    result = table[COLUMNS].dropna(subset=["VALEUR"]).copy()
+    dates = result["VALEUR"].astype(str).str.strip()
+    # Ignore page headings repeated in the middle of a long table.
+    dates = dates[(dates != "") & (dates.str.upper() != "VALEUR")]
+    result = result.loc[dates.index].copy()
+    result["VALEUR"] = pd.to_datetime(dates, format="%d.%m.%y", errors="coerce")
+    if result["VALEUR"].isna().any():
+        raise ValueError("Invalid value date (expected dd.mm.yy)")
+    for column in ["DEBIT", "CREDIT"]:
+        result[column] = result[column].map(_amount)
+    return result
+
+
+def read_tables(path):
+    import tabula
+
+    options = dict(stream=True, multiple_tables=True, pages="all")
+    tables = tabula.read_pdf(str(path), **options)
+    # Tabula's area detection can overlook a small table with no borders.
+    return tables or tabula.read_pdf(str(path), guess=False, **options)
+
+
+def extract(input_dir, output, reader=read_tables):
+    transactions = []
+    for path in sorted(input_dir.iterdir()):
+        if not path.is_file() or path.suffix.lower() != ".pdf":
             continue
-        df = df[['DATE LIBELLE','VALEUR','DEBIT','CREDIT']]
-        df = df.dropna(subset=['VALEUR'])
-        #print(df.columns)
-        dfs_clean.append(df)
+        before = len(transactions)
+        for table in reader(path):
+            cleaned = clean_table(table)
+            if cleaned is not None and not cleaned.empty:
+                transactions.append(cleaned)
+        if len(transactions) == before:
+            raise ValueError(f"No matching transactions in {path.name}")
+    if not transactions:
+        raise ValueError("No matching transactions found in the input PDFs")
 
-df = pd.concat(dfs_clean,ignore_index=True)
-#df['DEBIT'] = df['DEBIT'].replace('.')
-df['DEBIT'] = df['DEBIT'].str.replace(',','.')
-df['DEBIT'] = df['DEBIT'].str.replace(' ','')
-df['DEBIT'] = pd.to_numeric(df['DEBIT'], errors='coerce')
+    data = pd.concat(transactions, ignore_index=True)
+    # Never leave a partial CSV or truncate an existing export on failure.
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", newline="", dir=output.parent, delete=False
+    ) as handle:
+        temporary = Path(handle.name)
+        try:
+            data.to_csv(handle, index=False, date_format="%Y-%m-%d")
+            handle.close()
+            temporary.replace(output)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return len(data)
 
-#print(df['DEBIT'])
-#df['DEBIT'] = df['DEBIT'].astype(float)
 
-df['CREDIT'] = df['CREDIT'].str.replace(',','.')
-df['CREDIT'] = df['CREDIT'].str.replace(' ','')
-#df['CREDIT'] = df['CREDIT'].astype(float)
-df['CREDIT'] = pd.to_numeric(df['CREDIT'], errors='coerce')
-df['VALEUR'] = pd.to_datetime(df['VALEUR'], format="%d.%m.%y")
-
-df = pd.concat(dfs_clean,ignore_index=True)
-df.to_csv('data.csv', index=False)
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input-dir", type=Path, default=Path("input_pdf"))
+    parser.add_argument("--output", type=Path, default=Path("data.csv"))
+    args = parser.parse_args()
+    if args.output.suffix.lower() != ".csv":
+        parser.error("--output must end in .csv")
+    try:
+        count = extract(args.input_dir, args.output)
+    except (OSError, ValueError, ImportError) as error:
+        parser.error(str(error))
+    print(f"Exported {count} transaction(s).")
